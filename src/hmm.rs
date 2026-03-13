@@ -178,8 +178,6 @@ impl HiddenMarkovModel {
     /// # Returns
     /// `(states, observations)` — both `Vec<i64>`
     pub fn sample(&self, length: usize) -> (Vec<i64>, Vec<i64>) {
-        let device = self.vs.device();
-
         let pi = self.log_pi().exp();
         let a = self.log_a().exp();
         let b = self.log_b().exp();
@@ -204,6 +202,21 @@ impl HiddenMarkovModel {
         }
 
         (states, observations)
+    }
+
+    // ───────── Batch helpers ─────────
+
+    /// Total negative log-likelihood over a slice of 1-D observation sequences.
+    pub fn batch_nll(&self, sequences: &[Tensor]) -> Tensor {
+        sequences.iter().fold(
+            Tensor::zeros([], (Kind::Float, self.vs.device())),
+            |acc, seq| acc - self.forward_log_likelihood(seq),
+        )
+    }
+
+    /// Build an Adam optimizer over this model's parameters.
+    pub fn build_optimizer(&self, lr: f64) -> nn::Optimizer {
+        nn::Adam::default().build(&self.vs, lr).unwrap()
     }
 
     // ───────── Pretty-print ─────────

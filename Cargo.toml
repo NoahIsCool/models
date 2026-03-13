@@ -9,3 +9,14 @@ pyo3 = { version = "0.27.0", features = ["extension-module"] }
 hmmm = "0.2.0"
 ndarray = "0.16.1"
 rand = "0.7.3"
+# Data pipeline
+crossbeam-channel = "0.5"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+memmap2 = "0.9"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+tokenizers = { version = "0.21", features = ["http"] }
+indicatif = "0.17"
