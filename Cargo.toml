@@ -8,7 +8,8 @@ tch = { version = "0.23.0", features = ["download-libtorch"] }
 pyo3 = { version = "0.27.0", features = ["extension-module"] }
 hmmm = "0.2.0"
 ndarray = "0.16.1"
-rand = "0.7.3"
+rand = "0.8"
+rand_distr = "0.4"
 # Data pipeline
 crossbeam-channel = "0.5"
 rayon = "1"

@@ -9,8 +9,6 @@ use hmm::HiddenMarkovModel;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::time::Duration;
-use tch::Device;
 
 #[derive(Parser)]
 #[command(name = "hmm-train", about = "Train an HMM on a tokenized C4 dataset")]
@@ -20,28 +18,36 @@ struct Args {
     preprocessed_dir: PathBuf,
 
     /// Number of hidden states
-    #[arg(long, default_value = "8")]
+    #[arg(long, default_value = "32")]
     num_states: i64,
 
     /// Number of gradient steps
-    #[arg(long, default_value = "1000")]
+    #[arg(long, default_value = "10000")]
     num_steps: usize,
 
     /// Sequences per gradient step
-    #[arg(long, default_value = "16")]
+    #[arg(long, default_value = "64")]
     batch_size: usize,
 
     /// Maximum token length per sequence (longer sequences are truncated, shorter are zero-padded)
-    #[arg(long, default_value = "128")]
+    #[arg(long, default_value = "256")]
     max_seq_len: usize,
 
     /// Adam learning rate
-    #[arg(long, default_value = "1e-3")]
+    #[arg(long, default_value = "3e-4")]
     learning_rate: f64,
 
     /// Print a JSON log line every N steps
-    #[arg(long, default_value = "10")]
+    #[arg(long, default_value = "100")]
     log_every: usize,
+
+    /// Number of background data-loader worker threads
+    #[arg(long, default_value = "4")]
+    num_workers: usize,
+
+    /// Max number of batches to buffer in the data-loader channel
+    #[arg(long, default_value = "16")]
+    channel_capacity: usize,
 
     /// Save model weights to this path after training (.safetensors recommended)
     #[arg(long)]
@@ -90,7 +96,7 @@ fn sparkline(values: &VecDeque<f64>) -> String {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let device = Device::Cpu;
+    let device = crate::utils::get_device();
 
     let vocab_size = read_vocab_size(&args.preprocessed_dir)?;
 
@@ -101,22 +107,20 @@ fn main() -> Result<()> {
         &args.preprocessed_dir,
         args.batch_size,
         args.max_seq_len,
-        2, // num_workers
-        8, // channel_capacity
+        args.num_workers,
+        args.channel_capacity,
         device,
     );
 
     let pb = ProgressBar::new(args.num_steps as u64);
     pb.set_style(
         ProgressStyle::with_template(
-            "{spinner:.cyan} [{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} steps \
+            "[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} steps \
              {msg} [{per_sec:.dim} • ETA {eta_precise}]",
         )
         .unwrap()
-        .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "✓"])
         .progress_chars("█▉▊▋▌▍▎▏  "),
     );
-    pb.enable_steady_tick(Duration::from_millis(100));
     pb.println(format!(
         "training  vocab_size={vocab_size}  num_states={}  batch_size={}  max_seq_len={}  lr={}",
         args.num_states, args.batch_size, args.max_seq_len, args.learning_rate,
@@ -129,10 +133,9 @@ fn main() -> Result<()> {
     for (step, batch) in loader.take(args.num_steps).enumerate() {
         // batch: Int64 tensor of shape [batch_size, max_seq_len]
         let n_rows = batch.size()[0];
-        let seqs: Vec<_> = (0..n_rows).map(|i| batch.select(0, i)).collect();
 
         opt.zero_grad();
-        let nll = model.batch_nll(&seqs);
+        let nll = model.batch_nll_2d(&batch);
         nll.backward();
         opt.step();
 
@@ -151,10 +154,10 @@ fn main() -> Result<()> {
 
             pb.set_message(format!("nll/seq={nll_per_seq:.2}  {spark}"));
 
-            println!(
-                r#"{{"step":{step},"nll":{nll_val:.4},"nll_per_seq":{nll_per_seq:.4},"seqs":{n_rows},"tokens":{}}}"#,
-                n_rows * args.max_seq_len as i64
-            );
+            // println!(
+            //     r#"{{"step":{step},"nll":{nll_val:.4},"nll_per_seq":{nll_per_seq:.4},"seqs":{n_rows},"tokens":{}}}"#,
+            //     n_rows * args.max_seq_len as i64
+            // );
         }
     }
 

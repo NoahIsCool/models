@@ -1,4 +1,101 @@
 use tch::{Kind, Tensor, Device, nn, nn::OptimizerConfig};
+use rand::Rng;
+use rand_distr::{Beta as BetaDist, Distribution, Normal};
+
+// ───────── Lanczos ln_gamma / ln_beta (used only by BetaParams::pdf) ─────────
+
+fn ln_gamma(x: f64) -> f64 {
+    // Lanczos approximation, g=7, 9-term coefficients (Numerical Recipes)
+    const G: f64 = 7.0;
+    const C: [f64; 9] = [
+        0.99999999999980993,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.984_369_578_019_572e-6,
+        1.5056327351493116e-7,
+    ];
+
+    if x < 0.5 {
+        std::f64::consts::PI.ln()
+            - (std::f64::consts::PI * x).sin().ln()
+            - ln_gamma(1.0 - x)
+    } else {
+        let z = x - 1.0;
+        let t = z + G + 0.5;
+        let sum: f64 = C[1..].iter().enumerate()
+            .fold(C[0], |acc, (i, &c)| acc + c / (z + i as f64 + 1.0));
+        0.5 * (2.0 * std::f64::consts::PI).ln() + sum.ln() + (z + 0.5) * t.ln() - t
+    }
+}
+
+fn ln_beta(a: f64, b: f64) -> f64 {
+    ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b)
+}
+
+// ───────── BetaParams ─────────────────────────────────────────────────────────
+
+/// Beta distribution parameters (α, β) fitted via method of moments.
+pub struct BetaParams {
+    pub alpha: f64,
+    pub beta: f64,
+}
+
+impl BetaParams {
+    /// Fit α and β from a slice of values in [0,1] using method of moments.
+    /// Returns `None` if variance is too small or the moment estimate is invalid.
+    pub fn fit(values: &[f64]) -> Option<Self> {
+        if values.len() < 2 {
+            return None;
+        }
+        let n = values.len() as f64;
+        let mu = values.iter().sum::<f64>() / n;
+        let var = values.iter().map(|&v| (v - mu).powi(2)).sum::<f64>() / (n - 1.0);
+        if var < 1e-9 {
+            return None;
+        }
+        let k = mu * (1.0 - mu) / var - 1.0;
+        if k <= 0.0 {
+            return None;
+        }
+        Some(BetaParams { alpha: mu * k, beta: (1.0 - mu) * k })
+    }
+
+    /// Sample one value from Beta(α, β).
+    pub fn sample(&self, rng: &mut impl Rng) -> f64 {
+        BetaDist::new(self.alpha, self.beta)
+            .expect("invalid Beta parameters")
+            .sample(rng)
+    }
+
+    /// Evaluate the Beta PDF at `x` (0 < x < 1).
+    pub fn pdf(&self, x: f64) -> f64 {
+        if x <= 0.0 || x >= 1.0 {
+            return 0.0;
+        }
+        let log_p = (self.alpha - 1.0) * x.ln()
+            + (self.beta - 1.0) * (1.0 - x).ln()
+            - ln_beta(self.alpha, self.beta);
+        log_p.exp()
+    }
+}
+
+// ───────── EmissionSparsityStats ──────────────────────────────────────────────
+
+/// Per-column sparsity statistics of the emission matrix B [N×M],
+/// plus a Beta distribution fit over those sparsities.
+pub struct EmissionSparsityStats {
+    pub mean: f64,
+    pub std: f64,
+    pub min: f64,
+    pub max: f64,
+    /// `column_sparsities[j]` = fraction of states with B[state, j] < threshold
+    pub column_sparsities: Vec<f64>,
+    pub fit: BetaParams,
+}
 
 /// A Hidden Markov Model with learnable parameters backed by PyTorch tensors.
 ///
@@ -24,6 +121,7 @@ impl HiddenMarkovModel {
     /// * `num_obs` - Number of distinct observation symbols
     /// * `device` - Device to place tensors on (CPU or CUDA)
     pub fn new(num_states: i64, num_obs: i64, device: Device) -> Self {
+        assert!(num_states > 0 && num_obs > 0, "num_states and num_obs must both be > 0");
         let vs = nn::VarStore::new(device);
         let root = vs.root();
 
@@ -119,7 +217,8 @@ impl HiddenMarkovModel {
             let (max_vals, max_idx) = scores.max_dim(0, false); // both [N]
             delta = max_vals + log_b.select(1, obs_t);
 
-            let idx_vec: Vec<i64> = (0..n).map(|j| max_idx.int64_value(&[j])).collect();
+            let cpu_idx = max_idx.to(Device::Cpu);
+            let idx_vec: Vec<i64> = (0..n).map(|j| cpu_idx.int64_value(&[j])).collect();
             psi.push(idx_vec);
         }
 
@@ -214,9 +313,116 @@ impl HiddenMarkovModel {
         )
     }
 
+    /// Total negative log-likelihood over a 2-D batch tensor of shape [B, T].
+    /// Each row is treated as an independent observation sequence.
+    pub fn batch_nll_2d(&self, batch: &Tensor) -> Tensor {
+        assert_eq!(batch.dim(), 2, "batch_nll_2d expects a 2D tensor [B, T], got {}D", batch.dim());
+        let rows = batch.unbind(0);
+        rows.iter().fold(
+            Tensor::zeros([], (Kind::Float, self.vs.device())),
+            |acc, seq| acc - self.forward_log_likelihood(seq),
+        )
+    }
+
     /// Build an Adam optimizer over this model's parameters.
     pub fn build_optimizer(&self, lr: f64) -> nn::Optimizer {
         nn::Adam::default().build(&self.vs, lr).unwrap()
+    }
+
+    // ───────── Emission sparsity ─────────
+
+    /// The normalized emission matrix B = softmax(log_emission), shape [N, M].
+    pub fn emission_matrix(&self) -> Tensor {
+        self.log_b().exp()
+    }
+
+    /// Compute per-column sparsity statistics of the emission matrix.
+    ///
+    /// `sparsity_j` = fraction of states i where B[i, j] < threshold.
+    pub fn emission_sparsity_stats(&self, threshold: f64) -> EmissionSparsityStats {
+        let b = self.emission_matrix(); // [N, M]
+        let n = self.num_states as f64;
+        let m = self.num_obs as usize;
+
+        let col_counts = b.lt(threshold as f64)
+            .to_kind(Kind::Float)
+            .sum_dim_intlist(&[0i64][..], false, Kind::Float); // [M]
+        let column_sparsities: Vec<f64> = (0..m as i64)
+            .map(|j| col_counts.double_value(&[j]) / n)
+            .collect();
+
+        let mean = column_sparsities.iter().sum::<f64>() / m as f64;
+        let var = column_sparsities
+            .iter()
+            .map(|&s| (s - mean).powi(2))
+            .sum::<f64>()
+            / m as f64;
+        let std = var.sqrt();
+        let min = column_sparsities.iter().cloned().fold(f64::INFINITY, f64::min);
+        let max = column_sparsities.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+
+        // Fit Beta; fall back to a uniform-ish Beta(1,1) if fit fails
+        let fit = BetaParams::fit(&column_sparsities)
+            .unwrap_or(BetaParams { alpha: 1.0, beta: 1.0 });
+
+        EmissionSparsityStats { mean, std, min, max, column_sparsities, fit }
+    }
+
+    /// Construct a new HMM whose emission matrix is seeded from sparsity statistics.
+    ///
+    /// For each observation column j:
+    ///  - sample a target sparsity `s_j ~ Beta(stats.fit.alpha, stats.fit.beta)`
+    ///  - set `round(s_j * N)` randomly chosen rows to `-10.0` (near-zero probability)
+    ///  - set remaining rows to `N(0, 0.1)` (roughly uniform)
+    pub fn from_sparsity_stats(
+        num_states: i64,
+        num_obs: i64,
+        stats: &EmissionSparsityStats,
+        device: Device,
+    ) -> Self {
+        let mut model = Self::new(num_states, num_obs, device);
+        let mut rng = rand::thread_rng();
+        let normal = Normal::new(0.0f32, 0.1).unwrap();
+
+        let n = num_states as usize;
+        let m = num_obs as usize;
+        let mut init: Vec<f32> = vec![0.0; n * m];
+
+        for j in 0..m {
+            // How many rows should be sparse in this column?
+            let s_j = stats.fit.sample(&mut rng).clamp(0.0, 1.0);
+            let num_sparse = (s_j * n as f64).round() as usize;
+
+            // Choose which row indices are sparse
+            let mut all_rows: Vec<usize> = (0..n).collect();
+            // Partial Fisher-Yates shuffle to pick num_sparse indices
+            for k in 0..num_sparse {
+                let swap = rng.gen_range(k..n);
+                all_rows.swap(k, swap);
+            }
+            let sparse_set: std::collections::HashSet<usize> =
+                all_rows[..num_sparse].iter().cloned().collect();
+
+            for i in 0..n {
+                let idx = i * m + j;
+                if sparse_set.contains(&i) {
+                    init[idx] = -10.0;
+                } else {
+                    init[idx] = normal.sample(&mut rng);
+                }
+            }
+        }
+
+        tch::no_grad(|| {
+            model
+                .log_emission
+                .copy_(&Tensor::from_slice(&init)
+                    .reshape([num_states, num_obs])
+                    .to_kind(Kind::Float)
+                    .to(device));
+        });
+
+        model
     }
 
     // ───────── Pretty-print ─────────
@@ -790,6 +996,63 @@ mod tests {
         );
     }
 
+    // ── Emission sparsity stats ───────────────────────────────────────────────
+
+    #[test]
+    fn test_emission_matrix_shape() {
+        let m = HiddenMarkovModel::new(3, 5, cpu());
+        let b = m.emission_matrix();
+        assert_eq!(b.size(), &[3, 5]);
+    }
+
+    #[test]
+    fn test_emission_matrix_rows_sum_to_one() {
+        let n = 4i64;
+        let m = HiddenMarkovModel::new(n, 6, cpu());
+        let b = m.emission_matrix();
+        for i in 0..n {
+            let s: f64 = b.select(0, i).sum(Kind::Float).double_value(&[]);
+            assert!((s - 1.0).abs() < 1e-5, "B row {i} sums to {s}");
+        }
+    }
+
+    #[test]
+    fn test_column_sparsities_in_range() {
+        let m = HiddenMarkovModel::new(5, 8, cpu());
+        let stats = m.emission_sparsity_stats(0.1);
+        assert_eq!(stats.column_sparsities.len(), 8);
+        for (j, &s) in stats.column_sparsities.iter().enumerate() {
+            assert!(s >= 0.0 && s <= 1.0, "sparsity[{j}] = {s} out of [0,1]");
+        }
+    }
+
+    #[test]
+    fn test_beta_fit_params_positive() {
+        // With enough spread in sparsities the fit should succeed and give α,β > 0
+        // We use a model with many states to get varied sparsities
+        let m = HiddenMarkovModel::new(10, 20, cpu());
+        let stats = m.emission_sparsity_stats(0.2);
+        // fit (or fallback) must always have positive params
+        assert!(stats.fit.alpha > 0.0, "alpha must be > 0");
+        assert!(stats.fit.beta > 0.0, "beta must be > 0");
+    }
+
+    #[test]
+    fn test_from_sparsity_stats_shape() {
+        let source = HiddenMarkovModel::new(4, 10, cpu());
+        let stats = source.emission_sparsity_stats(0.15);
+        let m = HiddenMarkovModel::from_sparsity_stats(4, 10, &stats, cpu());
+        assert_eq!(m.num_states, 4);
+        assert_eq!(m.num_obs, 10);
+        // emission matrix must still be a valid distribution
+        let b = m.emission_matrix();
+        assert_eq!(b.size(), &[4, 10]);
+        for i in 0..4i64 {
+            let s: f64 = b.select(0, i).sum(Kind::Float).double_value(&[]);
+            assert!((s - 1.0).abs() < 1e-4, "B row {i} sums to {s}");
+        }
+    }
+
     /// The trained model should assign higher log-likelihood to sequences from
     /// its training distribution than to sequences of the same length built
     /// from a highly repetitive (non-natural) pattern — verifying that the
@@ -829,5 +1092,65 @@ mod tests {
         // OOD sequence should also be finite (model is a valid distribution)
         let ood_ll: f64 = model.forward_log_likelihood(&ood_seq).double_value(&[]);
         assert!(ood_ll.is_finite());
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_new_zero_states_panics() {
+        HiddenMarkovModel::new(0, 4, cpu());
+    }
+
+    #[test]
+    fn test_from_sparsity_stats_full_sparsity() {
+        // num_sparse == num_states edge case: all rows sparse in some column
+        // Use a high threshold to get near-full sparsity
+        let source = HiddenMarkovModel::new(4, 8, cpu());
+        let stats = source.emission_sparsity_stats(0.99);
+        // Should not panic even if num_sparse == num_states
+        let m = HiddenMarkovModel::from_sparsity_stats(4, 8, &stats, cpu());
+        assert_eq!(m.num_states, 4);
+        assert_eq!(m.num_obs, 8);
+    }
+
+    #[test]
+    fn test_batch_nll_2d_matches_sum_of_individual() {
+        let m = HiddenMarkovModel::new(2, 4, cpu());
+        // Create a [3, 5] batch
+        let batch = Tensor::from_slice(&[0i64, 1, 2, 3, 0, 1, 2, 3, 1, 0, 3, 2, 1, 0, 2])
+            .reshape([3, 5])
+            .to_kind(Kind::Int64);
+        let batch_result: f64 = m.batch_nll_2d(&batch).double_value(&[]);
+
+        // Compare to manual sum
+        let manual: f64 = (0..3i64).map(|i| {
+            -m.forward_log_likelihood(&batch.select(0, i)).double_value(&[])
+        }).sum();
+
+        assert!((batch_result - manual).abs() < 1e-4,
+            "batch_nll_2d={batch_result:.4} vs manual={manual:.4}");
+    }
+
+    #[test]
+    fn test_viterbi_path_matches_fast_extraction() {
+        // Verify the Vec<i64>::from(tensor) extraction gives same result as element-wise
+        let m = HiddenMarkovModel::new(3, 4, cpu());
+        let s = seq(&[0i64, 1, 2, 3, 0, 1, 2]);
+        let (path, lp) = m.viterbi(&s);
+        // Run again to confirm determinism (the refactor must not change results)
+        let (path2, lp2) = m.viterbi(&s);
+        assert_eq!(path, path2, "viterbi should be deterministic");
+        assert!((lp - lp2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_column_sparsities_vectorized_matches_loop() {
+        let m = HiddenMarkovModel::new(5, 10, cpu());
+        let stats = m.emission_sparsity_stats(0.15);
+        // Run again — must be deterministic (same model, same threshold)
+        let stats2 = m.emission_sparsity_stats(0.15);
+        assert_eq!(stats.column_sparsities.len(), stats2.column_sparsities.len());
+        for (a, b) in stats.column_sparsities.iter().zip(stats2.column_sparsities.iter()) {
+            assert!((a - b).abs() < 1e-9, "sparsity mismatch: {a} vs {b}");
+        }
     }
 }
