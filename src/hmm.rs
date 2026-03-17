@@ -126,9 +126,9 @@ impl HiddenMarkovModel {
         let root = vs.root();
 
         // Unconstrained parameters — we'll apply log-softmax to get valid log-probabilities.
-        let log_transition = root.var("transition", &[num_states, num_states], nn::Init::Randn { mean: 0.0, stdev: 0.1 });
-        let log_emission = root.var("emission", &[num_states, num_obs], nn::Init::Randn { mean: 0.0, stdev: 0.1 });
-        let log_initial = root.var("initial", &[num_states], nn::Init::Randn { mean: 0.0, stdev: 0.1 });
+        let log_transition = root.var("transition", &[num_states, num_states], nn::Init::Randn { mean: 0.0, stdev: 0.5 });
+        let log_emission = root.var("emission", &[num_states, num_obs], nn::Init::Randn { mean: 0.0, stdev: 0.5 });
+        let log_initial = root.var("initial", &[num_states], nn::Init::Randn { mean: 0.0, stdev: 0.5 });
 
         HiddenMarkovModel {
             num_states,
@@ -159,6 +159,32 @@ impl HiddenMarkovModel {
 
     // ───────── Forward algorithm ─────────
 
+    /// Inner forward pass operating on pre-computed log matrices.
+    fn forward_ll_inner(
+        log_a: &Tensor,
+        log_b: &Tensor,
+        log_pi: &Tensor,
+        observations: &Tensor,
+        length: usize,
+    ) -> Tensor {
+        let t_len = observations.size()[0];
+        let eff_len = (length as i64).min(t_len);
+
+        // α_0[i] = log π[i] + log B[i, o_0]
+        let obs_0 = observations.int64_value(&[0]);
+        let mut alpha = log_pi + &log_b.select(1, obs_0);
+
+        for t in 1..eff_len {
+            let obs_t = observations.int64_value(&[t]);
+            // alpha[j] = log Σ_i exp(alpha[i] + log_a[i,j]) + log_b[j, o_t]
+            let expanded = alpha.unsqueeze(1) + log_a; // [N, N]
+            alpha = expanded.logsumexp([0], false) + log_b.select(1, obs_t); // [N]
+        }
+
+        // total log-likelihood = logsumexp over all final states
+        alpha.logsumexp([0], false)
+    }
+
     /// Compute the log-likelihood of an observation sequence using the forward algorithm.
     ///
     /// # Arguments
@@ -166,27 +192,12 @@ impl HiddenMarkovModel {
     ///
     /// # Returns
     /// Scalar tensor with log P(observations | model)
-    pub fn forward_log_likelihood(&self, observations: &Tensor) -> Tensor {
+    pub fn forward_log_likelihood(&self, observations: &Tensor, length: usize) -> Tensor {
+        assert!(length > 0 && observations.size()[0] > 0, "sequence length must be > 0");
         let log_a = self.log_a();
         let log_b = self.log_b();
         let log_pi = self.log_pi();
-
-        let t_len = observations.size()[0];
-
-        // α_0[i] = log π[i] + log B[i, o_0]
-        let obs_0 = observations.int64_value(&[0]);
-        let mut alpha = &log_pi + &log_b.select(1, obs_0);
-
-        for t in 1..t_len {
-            let obs_t = observations.int64_value(&[t]);
-            // alpha[j] = log Σ_i exp(alpha[i] + log_a[i,j]) + log_b[j, o_t]
-            // We expand alpha [N] → [N, 1], add log_a [N, N], logsumexp over dim 0
-            let expanded = alpha.unsqueeze(1) + &log_a; // [N, N]
-            alpha = expanded.logsumexp([0], false) + log_b.select(1, obs_t); // [N]
-        }
-
-        // total log-likelihood = logsumexp over all final states
-        alpha.logsumexp([0], false)
+        Self::forward_ll_inner(&log_a, &log_b, &log_pi, observations, length)
     }
 
     // ───────── Viterbi algorithm ─────────
@@ -198,19 +209,21 @@ impl HiddenMarkovModel {
     ///
     /// # Returns
     /// `(best_path, log_prob)` where `best_path` is a `Vec<i64>` and `log_prob` is a scalar.
-    pub fn viterbi(&self, observations: &Tensor) -> (Vec<i64>, f64) {
+    pub fn viterbi(&self, observations: &Tensor, length: usize) -> (Vec<i64>, f64) {
+        assert!(length > 0 && observations.size()[0] > 0, "sequence length must be > 0");
         let log_a = self.log_a();
         let log_b = self.log_b();
         let log_pi = self.log_pi();
 
         let t_len = observations.size()[0] as usize;
+        let eff_len = length.min(t_len);
         let n = self.num_states;
 
         let obs_0 = observations.int64_value(&[0]);
         let mut delta = &log_pi + &log_b.select(1, obs_0); // [N]
-        let mut psi: Vec<Vec<i64>> = Vec::with_capacity(t_len);
+        let mut psi: Vec<Vec<i64>> = Vec::with_capacity(eff_len);
 
-        for t in 1..t_len {
+        for t in 1..eff_len {
             let obs_t = observations.int64_value(&[t as i64]);
             // delta[i] + log_a[i,j] for all (i,j)
             let scores = delta.unsqueeze(1) + &log_a; // [N, N]
@@ -223,12 +236,12 @@ impl HiddenMarkovModel {
         }
 
         // Back-track
-        let mut path = vec![0i64; t_len];
+        let mut path = vec![0i64; eff_len];
         let (_, best_last) = delta.max_dim(0, false);
-        path[t_len - 1] = best_last.int64_value(&[]);
-        let log_prob = delta.double_value(&[path[t_len - 1]]);
+        path[eff_len - 1] = best_last.int64_value(&[]);
+        let log_prob = delta.double_value(&[path[eff_len - 1]]);
 
-        for t in (0..t_len - 1).rev() {
+        for t in (0..eff_len - 1).rev() {
             path[t] = psi[t][path[t + 1] as usize];
         }
 
@@ -253,7 +266,7 @@ impl HiddenMarkovModel {
             // Accumulate negative log-likelihood over all sequences
             let mut total_nll = Tensor::zeros([], (Kind::Float, self.vs.device()));
             for seq in sequences {
-                let ll = self.forward_log_likelihood(seq);
+                let ll = self.forward_log_likelihood(seq, seq.size()[0] as usize);
                 total_nll = total_nll - ll; // minimise negative log-likelihood
             }
 
@@ -309,18 +322,22 @@ impl HiddenMarkovModel {
     pub fn batch_nll(&self, sequences: &[Tensor]) -> Tensor {
         sequences.iter().fold(
             Tensor::zeros([], (Kind::Float, self.vs.device())),
-            |acc, seq| acc - self.forward_log_likelihood(seq),
+            |acc, seq| acc - self.forward_log_likelihood(seq, seq.size()[0] as usize),
         )
     }
 
     /// Total negative log-likelihood over a 2-D batch tensor of shape [B, T].
     /// Each row is treated as an independent observation sequence.
-    pub fn batch_nll_2d(&self, batch: &Tensor) -> Tensor {
+    pub fn batch_nll_2d(&self, batch: &Tensor, lengths: &[usize]) -> Tensor {
         assert_eq!(batch.dim(), 2, "batch_nll_2d expects a 2D tensor [B, T], got {}D", batch.dim());
         let rows = batch.unbind(0);
-        rows.iter().fold(
+        assert_eq!(lengths.len(), rows.len(), "lengths slice must match batch rows");
+        let log_a = self.log_a();
+        let log_b = self.log_b();
+        let log_pi = self.log_pi();
+        rows.iter().enumerate().fold(
             Tensor::zeros([], (Kind::Float, self.vs.device())),
-            |acc, seq| acc - self.forward_log_likelihood(seq),
+            |acc, (i, seq)| acc - Self::forward_ll_inner(&log_a, &log_b, &log_pi, seq, lengths[i]),
         )
     }
 
@@ -454,6 +471,90 @@ impl HiddenMarkovModel {
     pub fn load<P: AsRef<std::path::Path>>(&mut self, path: P) -> Result<(), tch::TchError> {
         self.vs.load(path)
     }
+
+    /// Construct a randomised HMM that preserves the S/V ratio and Beta-fit
+    /// emission sparsity of a previously saved model.
+    ///
+    /// # Arguments
+    /// * `path` - Path to a file saved with [`save`] (`.safetensors` recommended).
+    /// * `new_num_states` - Number of hidden states in the new model.
+    /// * `device` - Device to place the new model on.
+    ///
+    /// # Steps
+    /// 1. Peek at the checkpoint to discover `S_old` and `V_old` from the `"emission"` tensor.
+    /// 2. Compute `V_new = round(V_old * new_num_states / S_old)` (min 1) to preserve the ratio.
+    /// 3. Load the old model and compute its emission sparsity statistics.
+    /// 4. Return a fresh model seeded from those statistics via [`from_sparsity_stats`].
+    pub fn scaled_from<P: AsRef<std::path::Path>>(
+        path: P,
+        new_num_states: i64,
+        device: Device,
+    ) -> Result<Self, tch::TchError> {
+        // 1. Peek at the saved tensors to discover S_old and V_old.
+        let tensors = Tensor::load_multi(path.as_ref())?;
+        let emission_shape = tensors
+            .iter()
+            .find(|(name, _)| name == "emission")
+            .map(|(_, t)| t.size())
+            .ok_or_else(|| tch::TchError::FileFormat(
+                "no 'emission' tensor found in checkpoint".into(),
+            ))?;
+        let s_old = emission_shape[0];
+        let v_old = emission_shape[1];
+
+        // 2. Preserve the S/V ratio.
+        let v_new = ((v_old as f64 * new_num_states as f64 / s_old as f64).round() as i64).max(1);
+
+        // 3. Load the old model and fit sparsity statistics.
+        let mut old_model = Self::new(s_old, v_old, device);
+        old_model.load(path)?;
+        let stats = old_model.emission_sparsity_stats(1e-3);
+
+        // 4. Build and return a fresh randomised model with the new dimensions.
+        Ok(Self::from_sparsity_stats(new_num_states, v_new, &stats, device))
+    }
+
+    /// Return the normalised filtered state distribution p(z_T | x_0…x_{T-1})
+    /// as a Vec<f64> of length `num_states`, using the standard HMM convention.
+    /// This is the correct input for next-token prediction:
+    ///   p(x_next) = (filtered_state @ A) @ B
+    pub fn filtered_state(&self, observations: &Tensor, length: usize) -> Vec<f64> {
+        assert!(length > 0 && observations.size()[0] > 0, "sequence length must be > 0");
+        let log_a  = self.log_a();
+        let log_b  = self.log_b();
+        let log_pi = self.log_pi();
+
+        let eff_len = (length as i64).min(observations.size()[0]);
+        let obs_0   = observations.int64_value(&[0]);
+        let mut alpha = log_pi + log_b.select(1, obs_0);
+
+        for t in 1..eff_len {
+            let obs_t   = observations.int64_value(&[t]);
+            let expanded = alpha.unsqueeze(1) + &log_a;
+            alpha = expanded.logsumexp([0], false) + log_b.select(1, obs_t);
+        }
+
+        // Normalise in log-space then convert to probability
+        let log_norm = alpha.logsumexp([0], false);
+        let probs = (alpha - log_norm).exp().to(Device::Cpu);
+        (0..self.num_states)
+            .map(|i| probs.double_value(&[i]))
+            .collect()
+    }
+
+    /// Emission diversity loss: -mean_i KL(B_i || B̄)
+    /// where B̄ = mean(B, dim=0).  Subtracting this from the NLL loss encourages
+    /// states to stay differentiated from the population mean emission.
+    pub fn emission_diversity_loss(&self) -> Tensor {
+        let log_b = self.log_b();                                          // [N, M]
+        let b     = log_b.exp();                                           // [N, M]
+        let b_bar = b.mean_dim(&[0i64][..], true, Kind::Float);            // [1, M]
+        let log_b_bar = b_bar.clamp(1e-9, 1.0).log();
+        // KL(B_i || B̄) = sum_v B_i[v] * (log B_i[v] - log B̄[v])  summed over v, mean over i
+        let kl_per_state = (&b * (log_b - log_b_bar))
+            .sum_dim_intlist(&[1i64][..], false, Kind::Float);             // [N]
+        kl_per_state.mean(Kind::Float)
+    }
 }
 
 #[cfg(test)]
@@ -546,14 +647,16 @@ mod tests {
     #[test]
     fn test_forward_returns_scalar() {
         let m = HiddenMarkovModel::new(2, 3, cpu());
-        let ll = m.forward_log_likelihood(&seq(&[0, 1, 2]));
+        let obs = seq(&[0, 1, 2]);
+        let ll = m.forward_log_likelihood(&obs, obs.size()[0] as usize);
         assert_eq!(ll.size(), &[] as &[i64], "forward should return a scalar");
     }
 
     #[test]
     fn test_forward_single_observation() {
         let m = HiddenMarkovModel::new(2, 3, cpu());
-        let val: f64 = m.forward_log_likelihood(&seq(&[1])).double_value(&[]);
+        let obs = seq(&[1]);
+        let val: f64 = m.forward_log_likelihood(&obs, obs.size()[0] as usize).double_value(&[]);
         assert!(val <= 0.0, "log-prob should be ≤ 0, got {val}");
         assert!(val.is_finite(), "log-prob should be finite");
     }
@@ -561,8 +664,9 @@ mod tests {
     #[test]
     fn test_forward_multi_step_is_valid_log_prob() {
         let m = HiddenMarkovModel::new(3, 4, cpu());
+        let obs = seq(&[0, 1, 2, 3, 0, 1]);
         let val: f64 = m
-            .forward_log_likelihood(&seq(&[0, 1, 2, 3, 0, 1]))
+            .forward_log_likelihood(&obs, obs.size()[0] as usize)
             .double_value(&[]);
         assert!(val <= 0.0);
         assert!(val.is_finite());
@@ -573,7 +677,8 @@ mod tests {
         let num_obs = 5i64;
         let m = HiddenMarkovModel::new(3, num_obs, cpu());
         for idx in 0..num_obs {
-            let val: f64 = m.forward_log_likelihood(&seq(&[idx])).double_value(&[]);
+            let obs = seq(&[idx]);
+            let val: f64 = m.forward_log_likelihood(&obs, obs.size()[0] as usize).double_value(&[]);
             assert!(val.is_finite(), "obs {idx} gave non-finite ll = {val}");
         }
     }
@@ -582,9 +687,11 @@ mod tests {
     fn test_forward_prefix_geq_extension() {
         // log P(O_{1:T+k}) ≤ log P(O_{1:T}) for any extension
         let m = HiddenMarkovModel::new(2, 2, cpu());
-        let short_ll: f64 = m.forward_log_likelihood(&seq(&[0, 1])).double_value(&[]);
+        let short_obs = seq(&[0, 1]);
+        let short_ll: f64 = m.forward_log_likelihood(&short_obs, short_obs.size()[0] as usize).double_value(&[]);
+        let long_obs = seq(&[0, 1, 0, 1, 0, 1, 0, 1]);
         let long_ll: f64 = m
-            .forward_log_likelihood(&seq(&[0, 1, 0, 1, 0, 1, 0, 1]))
+            .forward_log_likelihood(&long_obs, long_obs.size()[0] as usize)
             .double_value(&[]);
         assert!(
             long_ll <= short_ll + 1e-4,
@@ -597,8 +704,8 @@ mod tests {
         // Deterministic model parameters → same result on repeated calls
         let m = HiddenMarkovModel::new(2, 3, cpu());
         let s = seq(&[0, 2, 1, 0]);
-        let ll1: f64 = m.forward_log_likelihood(&s).double_value(&[]);
-        let ll2: f64 = m.forward_log_likelihood(&s).double_value(&[]);
+        let ll1: f64 = m.forward_log_likelihood(&s, s.size()[0] as usize).double_value(&[]);
+        let ll2: f64 = m.forward_log_likelihood(&s, s.size()[0] as usize).double_value(&[]);
         assert!((ll1 - ll2).abs() < 1e-6);
     }
 
@@ -606,7 +713,8 @@ mod tests {
     fn test_forward_long_sequence_finite() {
         let m = HiddenMarkovModel::new(4, 5, cpu());
         let obs: Vec<i64> = (0..200).map(|i| i % 5).collect();
-        let val: f64 = m.forward_log_likelihood(&seq(&obs)).double_value(&[]);
+        let obs_t = seq(&obs);
+        let val: f64 = m.forward_log_likelihood(&obs_t, obs_t.size()[0] as usize).double_value(&[]);
         assert!(val.is_finite(), "forward should be finite for 200-step sequence");
     }
 
@@ -615,14 +723,16 @@ mod tests {
     #[test]
     fn test_viterbi_path_length_matches_input() {
         let m = HiddenMarkovModel::new(3, 4, cpu());
-        let (path, _) = m.viterbi(&seq(&[0, 1, 2, 3, 0]));
+        let obs = seq(&[0, 1, 2, 3, 0]);
+        let (path, _) = m.viterbi(&obs, obs.size()[0] as usize);
         assert_eq!(path.len(), 5);
     }
 
     #[test]
     fn test_viterbi_single_step() {
         let m = HiddenMarkovModel::new(2, 3, cpu());
-        let (path, lp) = m.viterbi(&seq(&[0]));
+        let obs = seq(&[0]);
+        let (path, lp) = m.viterbi(&obs, obs.size()[0] as usize);
         assert_eq!(path.len(), 1);
         assert!(path[0] >= 0 && path[0] < 2, "state out of range: {}", path[0]);
         assert!(lp.is_finite(), "log-prob should be finite");
@@ -632,7 +742,8 @@ mod tests {
     fn test_viterbi_states_in_valid_range() {
         let n = 4i64;
         let m = HiddenMarkovModel::new(n, 5, cpu());
-        let (path, _) = m.viterbi(&seq(&[0, 2, 4, 1, 3, 0, 2]));
+        let obs = seq(&[0, 2, 4, 1, 3, 0, 2]);
+        let (path, _) = m.viterbi(&obs, obs.size()[0] as usize);
         for &s in &path {
             assert!(s >= 0 && s < n, "state {s} out of range [0, {n})");
         }
@@ -643,8 +754,8 @@ mod tests {
         // forward = log Σ_paths P(O,Q) ≥ log max_path P(O,Q) = Viterbi log-prob
         let m = HiddenMarkovModel::new(3, 4, cpu());
         let s = seq(&[0, 1, 2, 0, 1]);
-        let forward_ll: f64 = m.forward_log_likelihood(&s).double_value(&[]);
-        let (_, viterbi_lp) = m.viterbi(&s);
+        let forward_ll: f64 = m.forward_log_likelihood(&s, s.size()[0] as usize).double_value(&[]);
+        let (_, viterbi_lp) = m.viterbi(&s, s.size()[0] as usize);
         assert!(
             viterbi_lp <= forward_ll + 1e-4,
             "Viterbi LP {viterbi_lp:.4} must be ≤ forward LL {forward_ll:.4}"
@@ -654,7 +765,8 @@ mod tests {
     #[test]
     fn test_viterbi_log_prob_is_finite() {
         let m = HiddenMarkovModel::new(2, 3, cpu());
-        let (_, lp) = m.viterbi(&seq(&[0, 1, 2, 0]));
+        let obs = seq(&[0, 1, 2, 0]);
+        let (_, lp) = m.viterbi(&obs, obs.size()[0] as usize);
         assert!(lp.is_finite(), "Viterbi log-prob should be finite");
     }
 
@@ -663,8 +775,8 @@ mod tests {
         // Same model, same sequence → identical path every time
         let m = HiddenMarkovModel::new(2, 3, cpu());
         let s = seq(&[0, 1, 0, 2, 1]);
-        let (path1, lp1) = m.viterbi(&s);
-        let (path2, lp2) = m.viterbi(&s);
+        let (path1, lp1) = m.viterbi(&s, s.size()[0] as usize);
+        let (path2, lp2) = m.viterbi(&s, s.size()[0] as usize);
         assert_eq!(path1, path2);
         assert!((lp1 - lp2).abs() < 1e-6);
     }
@@ -673,7 +785,8 @@ mod tests {
     fn test_viterbi_long_sequence_finite() {
         let m = HiddenMarkovModel::new(4, 5, cpu());
         let obs: Vec<i64> = (0..200).map(|i| i % 5).collect();
-        let (path, lp) = m.viterbi(&seq(&obs));
+        let obs_t = seq(&obs);
+        let (path, lp) = m.viterbi(&obs_t, obs_t.size()[0] as usize);
         assert_eq!(path.len(), 200);
         assert!(lp.is_finite(), "Viterbi log-prob should be finite for 200-step sequence");
     }
@@ -726,7 +839,7 @@ mod tests {
         let m = HiddenMarkovModel::new(2, 4, cpu());
         let (_, obs_vec) = m.sample(15);
         let t = Tensor::from_slice(&obs_vec).to_kind(Kind::Int64);
-        let ll: f64 = m.forward_log_likelihood(&t).double_value(&[]);
+        let ll: f64 = m.forward_log_likelihood(&t, t.size()[0] as usize).double_value(&[]);
         assert!(ll.is_finite(), "forward LL on sampled obs should be finite");
     }
 
@@ -753,14 +866,14 @@ mod tests {
 
         let init_nll: f64 = seqs
             .iter()
-            .map(|s| -m.forward_log_likelihood(s).double_value(&[]))
+            .map(|s| -m.forward_log_likelihood(s, s.size()[0] as usize).double_value(&[]))
             .sum();
 
         m.fit(&seqs, 100, 1e-2);
 
         let final_nll: f64 = seqs
             .iter()
-            .map(|s| -m.forward_log_likelihood(s).double_value(&[]))
+            .map(|s| -m.forward_log_likelihood(s, s.size()[0] as usize).double_value(&[]))
             .sum();
 
         assert!(
@@ -780,7 +893,8 @@ mod tests {
         ];
         m.fit(&seqs, 50, 1e-2);
         // All parameters should still be finite
-        let ll: f64 = m.forward_log_likelihood(&seq(&[0, 1, 2])).double_value(&[]);
+        let obs = seq(&[0, 1, 2]);
+        let ll: f64 = m.forward_log_likelihood(&obs, obs.size()[0] as usize).double_value(&[]);
         assert!(ll.is_finite(), "LL should be finite after training on variable-length seqs");
     }
 
@@ -791,7 +905,8 @@ mod tests {
             .map(|i| seq(&[i % 4, (i + 1) % 4, (i + 2) % 4]))
             .collect();
         m.fit(&seqs, 200, 1e-2);
-        let ll: f64 = m.forward_log_likelihood(&seq(&[0, 1, 2, 3])).double_value(&[]);
+        let obs = seq(&[0, 1, 2, 3]);
+        let ll: f64 = m.forward_log_likelihood(&obs, obs.size()[0] as usize).double_value(&[]);
         assert!(ll.is_finite(), "LL should be finite after 200 epochs; got {ll}");
     }
 
@@ -810,8 +925,8 @@ mod tests {
         let m = HiddenMarkovModel::new(3, 4, cpu());
         for i in 0..10i64 {
             let s = seq(&[i % 4, (i + 1) % 4, (i + 2) % 4, i % 4]);
-            let fll: f64 = m.forward_log_likelihood(&s).double_value(&[]);
-            let (_, vlp) = m.viterbi(&s);
+            let fll: f64 = m.forward_log_likelihood(&s, s.size()[0] as usize).double_value(&[]);
+            let (_, vlp) = m.viterbi(&s, s.size()[0] as usize);
             assert!(
                 vlp <= fll + 1e-4,
                 "seq {i}: Viterbi {vlp:.4} > forward {fll:.4}"
@@ -841,7 +956,7 @@ mod tests {
         // Measure NLL on the TRAINING sequences before any gradient updates.
         let init_nll: f64 = train
             .iter()
-            .map(|s| -model.forward_log_likelihood(s).double_value(&[]))
+            .map(|s| -model.forward_log_likelihood(s, s.size()[0] as usize).double_value(&[]))
             .sum();
 
         model.fit(&train, 300, 5e-3);
@@ -849,7 +964,7 @@ mod tests {
         // After training the optimiser must have reduced the same loss it minimised.
         let trained_nll: f64 = train
             .iter()
-            .map(|s| -model.forward_log_likelihood(s).double_value(&[]))
+            .map(|s| -model.forward_log_likelihood(s, s.size()[0] as usize).double_value(&[]))
             .sum();
 
         // When training data is drawn from the same architecture as the learner,
@@ -891,14 +1006,14 @@ mod tests {
 
         let init_nll: f64 = train
             .iter()
-            .map(|s| -model.forward_log_likelihood(s).double_value(&[]))
+            .map(|s| -model.forward_log_likelihood(s, s.size()[0] as usize).double_value(&[]))
             .sum();
 
         model.fit(&train, 400, 1e-2);
 
         let trained_nll: f64 = train
             .iter()
-            .map(|s| -model.forward_log_likelihood(s).double_value(&[]))
+            .map(|s| -model.forward_log_likelihood(s, s.size()[0] as usize).double_value(&[]))
             .sum();
 
         assert!(trained_nll.is_finite(), "trained NLL should be finite");
@@ -931,13 +1046,13 @@ mod tests {
         let held = Tensor::from_slice(&held_obs).to_kind(Kind::Int64);
 
         let untrained = HiddenMarkovModel::new(2, 3, cpu());
-        let (_, untrained_viterbi_lp) = untrained.viterbi(&held);
+        let (_, untrained_viterbi_lp) = untrained.viterbi(&held, held.size()[0] as usize);
 
         let mut model = HiddenMarkovModel::new(2, 3, cpu());
         model.fit(&train, 200, 5e-3);
 
-        let forward_ll: f64 = model.forward_log_likelihood(&held).double_value(&[]);
-        let (_, trained_viterbi_lp) = model.viterbi(&held);
+        let forward_ll: f64 = model.forward_log_likelihood(&held, held.size()[0] as usize).double_value(&[]);
+        let (_, trained_viterbi_lp) = model.viterbi(&held, held.size()[0] as usize);
 
         // Fundamental invariant: Viterbi LP ≤ forward LL
         assert!(
@@ -958,7 +1073,7 @@ mod tests {
         model.fit(&[seq(&[0, 1, 2, 3, 0, 1])], 50, 1e-2);
 
         let s = seq(&[0, 2, 1, 3, 0]);
-        let ll_before: f64 = model.forward_log_likelihood(&s).double_value(&[]);
+        let ll_before: f64 = model.forward_log_likelihood(&s, s.size()[0] as usize).double_value(&[]);
 
         let tmp = std::env::temp_dir().join("hmm_test_roundtrip.safetensors");
         model.save(&tmp).expect("save failed");
@@ -967,7 +1082,7 @@ mod tests {
         loaded.load(&tmp).expect("load failed");
         std::fs::remove_file(&tmp).ok();
 
-        let ll_after: f64 = loaded.forward_log_likelihood(&s).double_value(&[]);
+        let ll_after: f64 = loaded.forward_log_likelihood(&s, s.size()[0] as usize).double_value(&[]);
         assert!(
             (ll_before - ll_after).abs() < 1e-5,
             "forward LL mismatch after roundtrip: before={ll_before}, after={ll_after}"
@@ -980,7 +1095,7 @@ mod tests {
         model.fit(&[seq(&[0, 1, 2, 3, 0, 1])], 50, 1e-2);
 
         let s = seq(&[0, 2, 1, 3, 0]);
-        let (path_before, _) = model.viterbi(&s);
+        let (path_before, _) = model.viterbi(&s, s.size()[0] as usize);
 
         let tmp = std::env::temp_dir().join("hmm_test_viterbi.safetensors");
         model.save(&tmp).expect("save failed");
@@ -989,7 +1104,7 @@ mod tests {
         loaded.load(&tmp).expect("load failed");
         std::fs::remove_file(&tmp).ok();
 
-        let (path_after, _) = loaded.viterbi(&s);
+        let (path_after, _) = loaded.viterbi(&s, s.size()[0] as usize);
         assert_eq!(
             path_before, path_after,
             "Viterbi path changed after save/load roundtrip"
@@ -1085,12 +1200,12 @@ mod tests {
 
         // In-distribution sequences should have reasonable likelihoods
         for s in &in_dist_test {
-            let ll: f64 = model.forward_log_likelihood(s).double_value(&[]);
+            let ll: f64 = model.forward_log_likelihood(s, s.size()[0] as usize).double_value(&[]);
             assert!(ll.is_finite(), "In-dist LL should be finite after training");
         }
 
         // OOD sequence should also be finite (model is a valid distribution)
-        let ood_ll: f64 = model.forward_log_likelihood(&ood_seq).double_value(&[]);
+        let ood_ll: f64 = model.forward_log_likelihood(&ood_seq, ood_seq.size()[0] as usize).double_value(&[]);
         assert!(ood_ll.is_finite());
     }
 
@@ -1119,11 +1234,15 @@ mod tests {
         let batch = Tensor::from_slice(&[0i64, 1, 2, 3, 0, 1, 2, 3, 1, 0, 3, 2, 1, 0, 2])
             .reshape([3, 5])
             .to_kind(Kind::Int64);
-        let batch_result: f64 = m.batch_nll_2d(&batch).double_value(&[]);
+        let b_size = batch.size();
+        let t_size = b_size[1] as usize;
+        let b_count = b_size[0] as usize;
+        let batch_result: f64 = m.batch_nll_2d(&batch, &vec![t_size; b_count]).double_value(&[]);
 
         // Compare to manual sum
         let manual: f64 = (0..3i64).map(|i| {
-            -m.forward_log_likelihood(&batch.select(0, i)).double_value(&[])
+            let row = batch.select(0, i);
+            -m.forward_log_likelihood(&row, row.size()[0] as usize).double_value(&[])
         }).sum();
 
         assert!((batch_result - manual).abs() < 1e-4,
@@ -1135,9 +1254,9 @@ mod tests {
         // Verify the Vec<i64>::from(tensor) extraction gives same result as element-wise
         let m = HiddenMarkovModel::new(3, 4, cpu());
         let s = seq(&[0i64, 1, 2, 3, 0, 1, 2]);
-        let (path, lp) = m.viterbi(&s);
+        let (path, lp) = m.viterbi(&s, s.size()[0] as usize);
         // Run again to confirm determinism (the refactor must not change results)
-        let (path2, lp2) = m.viterbi(&s);
+        let (path2, lp2) = m.viterbi(&s, s.size()[0] as usize);
         assert_eq!(path, path2, "viterbi should be deterministic");
         assert!((lp - lp2).abs() < 1e-6);
     }
@@ -1152,5 +1271,74 @@ mod tests {
         for (a, b) in stats.column_sparsities.iter().zip(stats2.column_sparsities.iter()) {
             assert!((a - b).abs() < 1e-9, "sparsity mismatch: {a} vs {b}");
         }
+    }
+
+    // ── Length-guard tests ────────────────────────────────────────────────────
+
+    #[test]
+    fn test_forward_with_length_less_than_tensor() {
+        // Pad a known prefix with zeros; forward on prefix via `length` must equal
+        // forward on the un-padded prefix tensor.
+        let m = HiddenMarkovModel::new(3, 5, cpu());
+        let prefix = seq(&[0i64, 2, 4, 1]);
+        let ll_prefix: f64 = m
+            .forward_log_likelihood(&prefix, prefix.size()[0] as usize)
+            .double_value(&[]);
+
+        // Append zeros (padding) and pass length=4 (the real prefix length)
+        let padded_data: Vec<i64> = vec![0, 2, 4, 1, 0, 0, 0];
+        let padded = seq(&padded_data);
+        let ll_padded: f64 = m
+            .forward_log_likelihood(&padded, 4) // only look at first 4 tokens
+            .double_value(&[]);
+
+        assert!(
+            (ll_prefix - ll_padded).abs() < 1e-5,
+            "forward with length < tensor must match forward on the prefix; \
+             ll_prefix={ll_prefix:.6}, ll_padded={ll_padded:.6}"
+        );
+    }
+
+    #[test]
+    fn test_viterbi_with_length_less_than_tensor() {
+        // Path length must equal `length`, not the full tensor length.
+        let m = HiddenMarkovModel::new(3, 5, cpu());
+        let padded_data: Vec<i64> = vec![0i64, 2, 4, 1, 0, 0, 0];
+        let padded = seq(&padded_data);
+        let length = 4usize;
+        let (path, _) = m.viterbi(&padded, length);
+        assert_eq!(
+            path.len(),
+            length,
+            "viterbi path length must equal `length` arg, not tensor size"
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_forward_empty_sequence_panics() {
+        let m = HiddenMarkovModel::new(2, 4, cpu());
+        m.forward_log_likelihood(&seq(&[0i64, 1]), 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_batch_nll_2d_panics_on_mismatched_lengths() {
+        let m = HiddenMarkovModel::new(2, 4, cpu());
+        let batch = Tensor::from_slice(&[0i64, 1, 2, 3, 0, 1, 2, 3])
+            .reshape([2, 4])
+            .to_kind(Kind::Int64);
+        // batch has 2 rows but we pass 3 lengths — must panic
+        m.batch_nll_2d(&batch, &[4, 4, 4]);
+    }
+
+    #[test]
+    fn test_filtered_state_sums_to_one() {
+        let m = HiddenMarkovModel::new(4, 6, cpu());
+        let obs = seq(&[0, 2, 1, 3]);
+        let result = m.filtered_state(&obs, 4);
+        assert_eq!(result.len(), 4);
+        let sum: f64 = result.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6, "filtered_state should sum to 1.0, got {sum}");
     }
 }

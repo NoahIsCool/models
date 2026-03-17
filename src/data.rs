@@ -1,13 +1,15 @@
 use crossbeam_channel::{bounded, Receiver};
 use memmap2::Mmap;
+use rand::rngs::SmallRng;
 use rand::seq::SliceRandom;
-use rand::thread_rng;
 use rand::Rng;
+use rand::SeedableRng;
 use serde::Deserialize;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 use tch::{Device, Kind, Tensor};
 
 // ─── Internal shard representation ───────────────────────────────────────────
@@ -83,12 +85,15 @@ fn read_token_batch(
     max_seq_len: usize,
     rng: &mut impl Rng,
     device: Device,
-) -> Option<Tensor> {
+) -> Option<(Tensor, Vec<usize>)> {
     let bin_file = File::open(&shard.bin_path).ok()?;
     let idx_file = File::open(&shard.idx_path).ok()?;
     let bin: Mmap = unsafe { Mmap::map(&bin_file).ok()? };
     let idx: Mmap = unsafe { Mmap::map(&idx_file).ok()? };
 
+    if idx.len() % 8 != 0 {
+        return None; // truncated index file — skip shard
+    }
     let num_seqs = idx.len() / 8;
     if num_seqs == 0 {
         return None;
@@ -100,10 +105,14 @@ fn read_token_batch(
     // Pre-allocate zeroed buffer (padding token = 0)
     let mut data = vec![0i64; batch_size * max_seq_len];
     let mut count = 0usize;
+    let mut lengths = vec![0usize; batch_size];
 
     for &seq_i in order.iter().take(batch_size) {
         let off_bytes = &idx[seq_i * 8..(seq_i + 1) * 8];
         let off = u64::from_le_bytes(off_bytes.try_into().unwrap()) as usize;
+        if off + 4 > bin.len() {
+            return None;
+        }
         let token_count =
             u32::from_le_bytes(bin[off..off + 4].try_into().unwrap()) as usize;
         let copy_len = token_count.min(max_seq_len);
@@ -117,6 +126,7 @@ fn read_token_batch(
         {
             row[i] = i64::from_le_bytes(chunk.try_into().unwrap());
         }
+        lengths[count] = copy_len;
         count += 1;
     }
 
@@ -128,13 +138,13 @@ fn read_token_batch(
         .reshape([count as i64, max_seq_len as i64])
         .to_kind(Kind::Int64)
         .to(device);
-    Some(tensor)
+    Some((tensor, lengths[..count].to_vec()))
 }
 
 // ─── DataLoader ───────────────────────────────────────────────────────────────
 
 pub struct C4DataLoader {
-    rx: Receiver<Tensor>,
+    rx: Receiver<(Tensor, Vec<usize>)>,
     _workers: Vec<thread::JoinHandle<()>>,
 }
 
@@ -146,6 +156,7 @@ impl C4DataLoader {
     /// * `max_seq_len`       – sequences are truncated / zero-padded to this length.
     /// * `num_workers`       – background producer threads.
     /// * `channel_capacity`  – max buffered batches (bounds peak memory usage).
+    /// * `seed`              – optional RNG seed for reproducibility; each worker gets `seed ^ worker_index`.
     /// * `device`            – target device for tensors.
     pub fn new(
         preprocessed_dir: impl AsRef<Path>,
@@ -153,31 +164,47 @@ impl C4DataLoader {
         max_seq_len: usize,
         num_workers: usize,
         channel_capacity: usize,
+        seed: Option<u64>,
         device: Device,
     ) -> Self {
         let shards = Arc::new(scan_shards(preprocessed_dir.as_ref()).unwrap_or_default());
 
-        let (tx, rx) = bounded::<Tensor>(channel_capacity);
+        let (tx, rx) = bounded::<(Tensor, Vec<usize>)>(channel_capacity);
 
         let workers: Vec<_> = (0..num_workers.max(1))
-            .map(|_| {
+            .map(|i| {
                 let shards = Arc::clone(&shards);
                 let tx = tx.clone();
                 thread::spawn(move || {
                     if shards.is_empty() {
                         return;
                     }
-                    let mut rng = thread_rng();
+                    let mut rng = match seed {
+                        Some(s) => SmallRng::seed_from_u64(s ^ i as u64),
+                        None => SmallRng::from_entropy(),
+                    };
+                    let mut consecutive_failures: u32 = 0;
                     loop {
                         let shard_i = rng.gen_range(0..shards.len());
                         let shard = &shards[shard_i];
                         match read_token_batch(shard, batch_size, max_seq_len, &mut rng, device) {
-                            Some(t) => {
-                                if tx.send(t).is_err() {
+                            Some((t, lengths)) => {
+                                consecutive_failures = 0;
+                                if tx.send((t, lengths)).is_err() {
                                     break; // receiver was dropped — shut down
                                 }
                             }
-                            None => continue,
+                            None => {
+                                consecutive_failures += 1;
+                                if consecutive_failures == 50 {
+                                    eprintln!(
+                                        "warning: data worker {i} has had {consecutive_failures} consecutive failures reading batches"
+                                    );
+                                }
+                                thread::sleep(Duration::from_millis(
+                                    (consecutive_failures as u64 * 5).min(10),
+                                ));
+                            }
                         }
                     }
                 })
@@ -192,7 +219,7 @@ impl C4DataLoader {
 }
 
 impl Iterator for C4DataLoader {
-    type Item = Tensor;
+    type Item = (Tensor, Vec<usize>);
 
     fn next(&mut self) -> Option<Self::Item> {
         self.rx.recv().ok()
@@ -248,13 +275,17 @@ mod tests {
         write_token_shard(&dir, 0, &[&seq_a, &seq_b, &seq_c]);
 
         const MAX_SEQ: usize = 8;
-        let mut loader = C4DataLoader::new(&dir, 2, MAX_SEQ, 1, 4, Device::Cpu);
+        let mut loader = C4DataLoader::new(&dir, 2, MAX_SEQ, 1, 4, None, Device::Cpu);
 
-        let t = loader.next().expect("expected a batch");
+        let (t, lengths) = loader.next().expect("expected a batch");
         let shape = t.size();
         assert_eq!(shape.len(), 2);
         assert_eq!(shape[0], 2, "batch_size=2");
         assert_eq!(shape[1], MAX_SEQ as i64, "max_seq_len={MAX_SEQ}");
+        assert_eq!(lengths.len(), 2, "expected 2 lengths");
+        for &l in &lengths {
+            assert!(l <= MAX_SEQ, "length {l} exceeds MAX_SEQ={MAX_SEQ}");
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }

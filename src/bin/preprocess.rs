@@ -43,6 +43,14 @@ struct Args {
     /// Process only the first N shards (for testing)
     #[arg(long)]
     shards: Option<usize>,
+
+    /// Output directory for validation shards (optional)
+    #[arg(long)]
+    val_dir: Option<PathBuf>,
+
+    /// Fraction of shards to hold out for validation, e.g. 0.05 = 5% (requires --val-dir)
+    #[arg(long, default_value = "0.05")]
+    val_split: f64,
 }
 
 #[derive(Deserialize)]
@@ -279,10 +287,22 @@ fn main() -> Result<()> {
         input_files.truncate(n);
     }
 
+    // Split into train / val
+    let val_files: Vec<PathBuf> = if let Some(ref vd) = args.val_dir {
+        fs::create_dir_all(vd)?;
+        let val_count = ((input_files.len() as f64 * args.val_split).ceil() as usize)
+            .min(input_files.len());
+        input_files.split_off(input_files.len() - val_count)
+    } else {
+        Vec::new()
+    };
+    let train_files = input_files;
+
     let tokenizer = Arc::new(load_tokenizer(&args.tokenizer)?);
     let sem = Arc::new(Semaphore::new(args.io_concurrency));
 
-    let pb = ProgressBar::new(input_files.len() as u64);
+    let total = train_files.len() + val_files.len();
+    let pb = ProgressBar::new(total as u64);
     pb.set_style(
         ProgressStyle::with_template(
             "[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} shards \
@@ -292,8 +312,9 @@ fn main() -> Result<()> {
         .progress_chars("█▉▊▋▌▍▎▏  "),
     );
     pb.println(format!(
-        "preprocessing {} shards  jobs={}  io_concurrency={}  retries={}  tokenizer={}",
-        input_files.len(),
+        "preprocessing {} train + {} val shards  jobs={}  io_concurrency={}  retries={}  tokenizer={}",
+        train_files.len(),
+        val_files.len(),
         args.jobs,
         args.io_concurrency,
         args.retries,
@@ -301,11 +322,11 @@ fn main() -> Result<()> {
     ));
 
     let pool = rayon::ThreadPoolBuilder::new().num_threads(args.jobs).build()?;
-
     let output_dir = args.output_dir.clone();
     let retries = args.retries;
+
     pool.install(|| {
-        input_files.par_iter().for_each(|path| {
+        train_files.par_iter().for_each(|path| {
             if let Err(e) =
                 process_with_retry(path, &output_dir, &tokenizer, &pb, &sem, retries)
             {
@@ -313,6 +334,17 @@ fn main() -> Result<()> {
             }
             pb.inc(1);
         });
+
+        if let Some(ref vd) = args.val_dir {
+            val_files.par_iter().for_each(|path| {
+                if let Err(e) =
+                    process_with_retry(path, vd, &tokenizer, &pb, &sem, retries)
+                {
+                    pb.println(format!("error (val): {}: {e:#}", path.display()));
+                }
+                pb.inc(1);
+            });
+        }
     });
 
     pb.finish_with_message("done");

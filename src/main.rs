@@ -9,6 +9,8 @@ use hmm::HiddenMarkovModel;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(name = "hmm-train", about = "Train an HMM on a tokenized C4 dataset")]
@@ -52,6 +54,30 @@ struct Args {
     /// Save model weights to this path after training (.safetensors recommended)
     #[arg(long)]
     save: Option<PathBuf>,
+
+    /// Save a checkpoint every N steps (requires --save); if unset, saves only at end
+    #[arg(long)]
+    save_every: Option<usize>,
+
+    /// Optional fixed random seed for reproducibility
+    #[arg(long)]
+    seed: Option<i64>,
+
+    /// Directory of preprocessed validation shards (optional; enables val NLL logging)
+    #[arg(long)]
+    val_dir: Option<PathBuf>,
+
+    /// Weight for emission diversity regularisation (0 = off, try 0.01–0.1)
+    #[arg(long, default_value = "0.0")]
+    emission_diversity_weight: f64,
+
+    /// Path to write NDJSON training metrics (one JSON object per line)
+    #[arg(long)]
+    metrics_file: Option<PathBuf>,
+
+    /// CUDA device index to use (ignored when running on MPS or CPU)
+    #[arg(long, default_value = "0")]
+    gpu: usize,
 }
 
 /// Read `vocab_size` from the first `.meta` file in `dir`.
@@ -96,7 +122,10 @@ fn sparkline(values: &VecDeque<f64>) -> String {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let device = crate::utils::get_device();
+    let device = crate::utils::get_device(Some(args.gpu));
+    if let Some(seed) = args.seed {
+        tch::manual_seed(seed);
+    }
 
     let vocab_size = read_vocab_size(&args.preprocessed_dir)?;
 
@@ -109,8 +138,21 @@ fn main() -> Result<()> {
         args.max_seq_len,
         args.num_workers,
         args.channel_capacity,
+        args.seed.map(|s| s as u64),
         device,
     );
+
+    let mut val_loader = args.val_dir.as_ref().map(|vd| {
+        C4DataLoader::new(
+            vd,
+            args.batch_size,
+            args.max_seq_len,
+            args.num_workers,
+            args.channel_capacity,
+            args.seed.map(|s| s as u64),
+            device,
+        )
+    });
 
     let pb = ProgressBar::new(args.num_steps as u64);
     pb.set_style(
@@ -122,46 +164,116 @@ fn main() -> Result<()> {
         .progress_chars("█▉▊▋▌▍▎▏  "),
     );
     pb.println(format!(
-        "training  vocab_size={vocab_size}  num_states={}  batch_size={}  max_seq_len={}  lr={}",
+        "training  vocab_size={vocab_size}  num_states={}  batch_size={}  max_seq_len={}  lr={}{}",
         args.num_states, args.batch_size, args.max_seq_len, args.learning_rate,
+        args.seed.map(|s| format!("  seed={s}")).unwrap_or_default(),
     ));
+
+    let interrupted = Arc::new(AtomicBool::new(false));
+    ctrlc::set_handler({
+        let interrupted = Arc::clone(&interrupted);
+        move || interrupted.store(true, Ordering::Relaxed)
+    })
+    .expect("failed to set Ctrl+C handler");
 
     // Rolling window of nll_per_seq values for the sparkline (last 40 log points)
     const SPARK_LEN: usize = 40;
     let mut history: VecDeque<f64> = VecDeque::with_capacity(SPARK_LEN + 1);
 
-    for (step, batch) in loader.take(args.num_steps).enumerate() {
-        // batch: Int64 tensor of shape [batch_size, max_seq_len]
-        let n_rows = batch.size()[0];
+    for (step, (batch, lengths)) in loader.take(args.num_steps).enumerate() {
+        if interrupted.load(Ordering::Relaxed) {
+            pb.println("interrupted — saving and exiting");
+            break;
+        }
+        // batch: Int64 tensor of shape [batch_size, max_seq_len]; lengths: actual token counts
+        let total_tokens: usize = lengths.iter().sum();
 
         opt.zero_grad();
-        let nll = model.batch_nll_2d(&batch);
-        nll.backward();
+        let nll = model.batch_nll_2d(&batch, &lengths);
+        let nll_per_tok = &nll / total_tokens as f64;
+        if args.emission_diversity_weight > 0.0 {
+            (&nll_per_tok - args.emission_diversity_weight * model.emission_diversity_loss()).backward();
+        } else {
+            nll_per_tok.backward();
+        }
+        opt.clip_grad_norm(1.0);
         opt.step();
 
         pb.inc(1);
 
+        if let (Some(n), Some(path)) = (args.save_every, &args.save) {
+            if (step + 1) % n == 0 {
+                if let Err(e) = model.save(path) {
+                    pb.println(format!("warning: checkpoint save failed: {e}"));
+                } else {
+                    pb.println(format!("checkpoint saved to {} (step {})", path.display(), step + 1));
+                }
+            }
+        }
+
         if step % args.log_every == 0 {
-            let nll_val: f64 = nll.double_value(&[]);
-            let nll_per_seq = nll_val / n_rows as f64;
+            let nll_per_token: f64 = nll_per_tok.double_value(&[]);
 
             // Update rolling history and sparkline
-            history.push_back(nll_per_seq);
+            history.push_back(nll_per_token);
             if history.len() > SPARK_LEN {
                 history.pop_front();
             }
             let spark = sparkline(&history);
 
-            pb.set_message(format!("nll/seq={nll_per_seq:.2}  {spark}"));
+            pb.set_message(format!("nll/tok={nll_per_token:.4}  {spark}"));
 
-            // println!(
-            //     r#"{{"step":{step},"nll":{nll_val:.4},"nll_per_seq":{nll_per_seq:.4},"seqs":{n_rows},"tokens":{}}}"#,
-            //     n_rows * args.max_seq_len as i64
-            // );
+            let mut val_nll_per_token_opt: Option<f64> = None;
+            if let Some(ref mut vl) = val_loader {
+                let maybe_batch = match vl.next() {
+                    some @ Some(_) => some,
+                    None => {
+                        // Loader exhausted — recreate and try once more
+                        *vl = C4DataLoader::new(
+                            args.val_dir.as_ref().unwrap(),
+                            args.batch_size,
+                            args.max_seq_len,
+                            args.num_workers,
+                            args.channel_capacity,
+                            args.seed.map(|s| s as u64),
+                            device,
+                        );
+                        vl.next()
+                    }
+                };
+                if let Some((val_batch, val_lengths)) = maybe_batch {
+                    let val_total: usize = val_lengths.iter().sum();
+                    let val_nll: f64 = tch::no_grad(|| {
+                        model.batch_nll_2d(&val_batch, &val_lengths).double_value(&[])
+                    });
+                    let val_nll_per_token = val_nll / val_total as f64;
+                    val_nll_per_token_opt = Some(val_nll_per_token);
+                    pb.println(format!("  val nll/tok={val_nll_per_token:.4}"));
+                }
+            }
+
+            if let Some(ref path) = args.metrics_file {
+                let mut obj = serde_json::json!({
+                    "step": step,
+                    "train_nll_per_tok": nll_per_token,
+                });
+                if let Some(v) = val_nll_per_token_opt {
+                    obj["val_nll_per_tok"] = serde_json::json!(v);
+                }
+                let line = serde_json::to_string(&obj).unwrap() + "\n";
+                let _ = std::fs::OpenOptions::new()
+                    .create(true).append(true)
+                    .open(path)
+                    .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+            }
         }
     }
 
-    pb.finish_with_message("training complete");
+    if interrupted.load(Ordering::Relaxed) {
+        pb.finish_with_message("interrupted");
+    } else {
+        pb.finish_with_message("training complete");
+    }
 
     if let Some(path) = &args.save {
         model.save(path)?;
