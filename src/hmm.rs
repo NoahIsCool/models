@@ -542,7 +542,7 @@ impl HiddenMarkovModel {
             .collect()
     }
 
-    /// Emission diversity loss: -mean_i KL(B_i || B̄)
+    /// Emission diversity loss: mean_i KL(B_i || B̄)
     /// where B̄ = mean(B, dim=0).  Subtracting this from the NLL loss encourages
     /// states to stay differentiated from the population mean emission.
     pub fn emission_diversity_loss(&self) -> Tensor {

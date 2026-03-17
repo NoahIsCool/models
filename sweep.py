@@ -25,17 +25,21 @@ import optuna
 # Constants
 # ---------------------------------------------------------------------------
 RUNNER = Path(__file__).parent / "run.sh"
-NUM_STATES = 256
+NUM_STATES = 2048
 NUM_WORKERS = 2
 CHANNEL_CAPACITY = 8
 POLL_INTERVAL_S = 5.0
 # ASHA rungs: first rung fires at LOG_EVERY steps (set via CLI), then *3 each time
-MAX_RUNG_STEPS = 5_000   # Rung 2 ceiling; binary is killed/completes by here
-BATCH_SIZES = [32, 64]
-SEQ_LENS = [64, 128, 256]
+MAX_RUNG_STEPS = 500  # Rung 2 ceiling; binary is killed/completes by here
+BATCH_SIZES = [2, 4]
+SEQ_LENS = [64, 128]
 
-# Measured peak VRAM per training run (MiB)
-VRAM_PER_RUN_MIB = 292
+# Worst-case peak VRAM per 2048-state run (MiB).
+# Backprop graph: B×T×N² tensors — worst case B=4, T=128, N=2048 → 8.6 GB.
+# Model + Adam states (param+grad+m+v): emission (2048×50257×4×4=1.6GB) + transition ≈ 1.6 GB total.
+# Observed peak: ~8.7 GB per process. Use 12000 MiB so floor(21975/12000)=1 slot per 24 GB GPU,
+# preventing two high-watermark trials from colliding on the same device.
+VRAM_PER_RUN_MIB = 12000 * 2
 
 
 def gpu_slots_from_vram(gpu_id: int, vram_per_run_mib: float,
@@ -109,13 +113,14 @@ def make_objective(gpu_queue: "queue.Queue[int]",
                    val_dir: Path | None,
                    log_every: int):
     def objective(trial: optuna.Trial) -> float:
-        lr          = trial.suggest_float("lr", 1e-5, 1e-3, log=True)
-        div_weight  = trial.suggest_float("div_weight", 1e-4, 0.02, log=True)
+        lr          = trial.suggest_float("lr", 3e-2, 3e-1, log=True)
+        div_weight  = trial.suggest_float("div_weight", 1e-3, 2e-2, log=True)
         batch_size  = trial.suggest_categorical("batch_size", BATCH_SIZES)
         max_seq_len = trial.suggest_categorical("max_seq_len", SEQ_LENS)
 
         gpu_id = gpu_queue.get()
         metrics_path = Path(tempfile.mktemp(suffix=".jsonl"))
+        stderr_path = metrics_path.with_suffix(".stderr")
         try:
             cmd = [
                 str(RUNNER),
@@ -135,11 +140,14 @@ def make_objective(gpu_queue: "queue.Queue[int]",
             if val_dir:
                 cmd += ["--val-dir", str(val_dir)]
 
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            env = {**__import__("os").environ, "RUST_BACKTRACE": "1"}
+            with open(stderr_path, "w") as stderr_f:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_f,
+                    env=env,
+                )
 
             while proc.poll() is None:
                 time.sleep(POLL_INTERVAL_S)
@@ -152,7 +160,14 @@ def make_objective(gpu_queue: "queue.Queue[int]",
                         proc.wait()
                         raise optuna.TrialPruned()
 
+            rc = proc.returncode
             last = _read_last_metric(metrics_path)
+            if last is None and rc != 0:
+                try:
+                    err = stderr_path.read_text().strip()
+                except OSError:
+                    err = "(unreadable)"
+                print(f"  trial {trial.number} failed (exit {rc}, gpu={gpu_id}): {err}")
             return (
                 (last.get("val_nll_per_tok") or last["train_nll_per_tok"])
                 if last else float("inf")
@@ -160,6 +175,7 @@ def make_objective(gpu_queue: "queue.Queue[int]",
         finally:
             gpu_queue.put(gpu_id)
             metrics_path.unlink(missing_ok=True)
+            stderr_path.unlink(missing_ok=True)
 
     return objective
 
@@ -173,13 +189,14 @@ def main() -> None:
                         help="Directory of preprocessed token shards")
     parser.add_argument("--val-dir", type=Path, default=None,
                         help="Optional validation shard directory")
-    parser.add_argument("--n-trials", type=int, default=100,
+    parser.add_argument("--n-trials", type=int, default=1000,
                         help="Total number of Optuna trials")
     parser.add_argument("--study-name", default="hmm-sweep",
                         help="Optuna study name (also used as SQLite DB filename)")
+    parser.add_argument("--study-dir", default="",)
     parser.add_argument("--full-budget-steps", type=int, default=30_000,
                         help="Steps used when retraining top-3 configs at full budget")
-    parser.add_argument("--log-every", type=int, default=250,
+    parser.add_argument("--log-every", type=int, default=10,
                         help="Rust binary --log-every; sets the first ASHA rung")
     args = parser.parse_args()
 
@@ -199,9 +216,10 @@ def main() -> None:
     print(f"Total concurrent trials: {n_workers}\n")
 
     # Create (or resume) Optuna study
+    db_path = (Path(args.study_dir) / f"{args.study_name}.db") if args.study_dir else Path(f"{args.study_name}.db")
     study = optuna.create_study(
         study_name=args.study_name,
-        storage=f"sqlite:///{args.study_name}.db",
+        storage=f"sqlite:///{db_path}",
         direction="minimize",
         sampler=optuna.samplers.TPESampler(n_startup_trials=20, seed=42),
         pruner=optuna.pruners.SuccessiveHalvingPruner(
